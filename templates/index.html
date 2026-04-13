@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>GovDeals Location Scraper + LLM Price Estimator</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    :root { color-scheme: light dark; --accent: #2d6cdf; --ok: #137333; --err: #c5221f; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      max-width: 1180px; margin: 30px auto; padding: 0 20px; line-height: 1.5;
+    }
+    h1 { margin: 0 0 4px; }
+    p.sub { color: #666; margin-top: 0; }
+    .card {
+      padding: 16px; border: 1px solid #ccc; border-radius: 10px;
+      margin-bottom: 18px; background: rgba(127,127,127,0.03);
+    }
+    .card h2 { margin: 0 0 10px; font-size: 16px; color: #555; letter-spacing: .02em; }
+    .row { display: grid; gap: 12px; }
+    .row.cols-4 { grid-template-columns: repeat(4, 1fr); }
+    .row.cols-3 { grid-template-columns: repeat(3, 1fr); }
+    .row.cols-2 { grid-template-columns: 1fr 1fr; }
+    label { display: flex; flex-direction: column; font-size: 13px; color: #666; }
+    label span.hint { color: #888; font-weight: normal; font-size: 11px; }
+    input[type=text], input[type=password], input[type=number], select {
+      padding: 8px; font-size: 14px; border: 1px solid #bbb; border-radius: 6px;
+      background: transparent; color: inherit;
+    }
+    button {
+      padding: 10px 14px; font-size: 15px; cursor: pointer;
+      background: var(--accent); color: white; border: none; border-radius: 6px;
+    }
+    button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+    button:disabled { background: #999; cursor: not-allowed; }
+    .check-inline { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; }
+
+    .categories {
+      max-height: 280px; overflow: auto; border: 1px solid #ddd; border-radius: 8px;
+      padding: 8px 12px; background: rgba(127,127,127,0.04);
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px 16px;
+    }
+    .cat-row { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 2px 0; }
+    .cat-row.level-2 { padding-left: 20px; font-size: 12px; color: #777; }
+    .cat-row .count { margin-left: auto; color: #888; font-variant-numeric: tabular-nums; }
+    .cat-actions { display: flex; gap: 10px; margin: 8px 0 4px; font-size: 13px; }
+    .cat-actions a { color: var(--accent); cursor: pointer; text-decoration: underline; }
+
+    .bar { height: 16px; background: #eee; border-radius: 8px; overflow: hidden; }
+    .bar > div { height: 100%; background: var(--accent); width: 0; transition: width .25s; }
+    .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px;
+             margin: 10px 0; font-size: 13px; }
+    .stats div { background: rgba(127,127,127,0.08); padding: 8px; border-radius: 6px; }
+
+    #log { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+           background: #111; color: #d3d7de; padding: 10px; border-radius: 6px;
+           max-height: 200px; overflow: auto; white-space: pre-wrap; }
+    a.dl { display: inline-block; margin-top: 8px; padding: 9px 14px;
+           background: var(--ok); color: white; text-decoration: none; border-radius: 6px; }
+
+    .status { font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+    .status.idle { color: #888; }
+    .status.running { color: var(--accent); }
+    .status.complete { color: var(--ok); }
+    .status.error { color: var(--err); }
+
+    .table-wrap { overflow: auto; max-height: 560px; border: 1px solid #ddd; border-radius: 8px; }
+    table.results { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.results th, table.results td {
+      padding: 6px 8px; border-bottom: 1px solid #eee; text-align: left;
+      vertical-align: top;
+    }
+    table.results th {
+      position: sticky; top: 0; background: var(--accent); color: white;
+      cursor: pointer; user-select: none; white-space: nowrap; z-index: 1;
+    }
+    table.results th .arrow { opacity: .6; margin-left: 4px; }
+    table.results td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    table.results td.desc { max-width: 360px; }
+    table.results td.rationale { max-width: 240px; color: #666; font-style: italic; }
+    table.results tr:nth-child(even) { background: rgba(127,127,127,0.04); }
+    .pos { color: var(--ok); font-weight: 600; }
+    .neg { color: var(--err); }
+    .filter-box { margin: 8px 0; display: flex; gap: 10px; align-items: center; font-size: 13px; }
+    .filter-box input { flex: 1; }
+    small.muted { color: #888; }
+  </style>
+</head>
+<body>
+  <h1>GovDeals Scraper + LLM Price Estimator</h1>
+  <p class="sub">Pulls every listing for a zip/radius, optionally asks Claude or Cohere
+  to estimate resale value from the short description, then writes a sortable CSV.</p>
+
+  <!-- STEP 1: location -->
+  <div class="card">
+    <h2>Step 1 · Location</h2>
+    <div class="row cols-4">
+      <label>Zip code
+        <input type="text" id="zipcode" value="90025" required>
+      </label>
+      <label>Radius (miles)
+        <input type="number" id="radius" value="25" min="1" max="500" required>
+      </label>
+      <label>Marketplace
+        <select id="business_id">
+          <option value="GD" selected>GovDeals (GD)</option>
+          <option value="AD">AllSurplus (AD)</option>
+          <option value="GI">GovPlanet (GI)</option>
+        </select>
+      </label>
+      <label>&nbsp;
+        <button type="button" id="loadCats">Load categories</button>
+      </label>
+    </div>
+    <label class="check-inline" style="margin-top: 10px;">
+      <input type="checkbox" id="restrict" checked>
+      Only keep rows matching the selected marketplace
+    </label>
+  </div>
+
+  <!-- STEP 2: categories -->
+  <div class="card" id="catCard" style="display:none">
+    <h2>Step 2 · Categories <small class="muted" id="catSummary"></small></h2>
+    <div class="cat-actions">
+      <a id="selAll">Select all</a>
+      <a id="selNone">Select none</a>
+      <a id="selL1">Only top-level</a>
+      <span style="margin-left:auto;color:#888" id="catSel">0 selected</span>
+    </div>
+    <div class="categories" id="cats"></div>
+  </div>
+
+  <!-- STEP 3: LLM (optional) -->
+  <div class="card" id="llmCard" style="display:none">
+    <h2>Step 3 · Price estimation <small class="muted">· optional</small></h2>
+    <label class="check-inline" style="margin-bottom:8px;">
+      <input type="checkbox" id="llm_enabled">
+      Estimate prices with an LLM (leave off to just scrape)
+    </label>
+    <div class="row cols-3" id="llmFields">
+      <label>Provider
+        <select id="llm_provider">
+          <option value="claude" selected>Anthropic (Claude)</option>
+          <option value="cohere">Cohere</option>
+        </select>
+      </label>
+      <label>Model <span class="hint">leave blank for default</span>
+        <input type="text" id="llm_model" placeholder="claude-haiku-4-5-20251001">
+      </label>
+      <label>API key <span class="hint">stored only in this page</span>
+        <input type="password" id="llm_api_key" placeholder="sk-ant-... or co-...">
+      </label>
+    </div>
+    <p style="margin: 8px 0 0; font-size: 12px; color: #777;">
+      Defaults: Claude → <code>claude-haiku-4-5-20251001</code> ·
+      Cohere → <code>command-a-03-2025</code>.
+      The key is only POSTed to your local server; it's never persisted to disk.
+    </p>
+  </div>
+
+  <!-- START -->
+  <div style="margin: 8px 0 18px;">
+    <button type="button" id="go" disabled>Start scrape</button>
+    <small class="muted" id="goHint" style="margin-left: 10px;">Load categories first.</small>
+  </div>
+
+  <!-- PROGRESS -->
+  <div class="card" id="progress" style="display:none">
+    <h2>Progress <span class="status idle" id="st" style="float:right;">idle</span></h2>
+    <div class="stats">
+      <div>Found: <b id="total">0</b></div>
+      <div>Page: <b id="page">0</b>/<b id="pages">0</b></div>
+      <div>Fetched: <b id="fetched">0</b></div>
+      <div>Kept: <b id="unique">0</b></div>
+      <div>Priced: <b id="priced">0</b>/<b id="pricedTotal">0</b></div>
+    </div>
+    <div class="bar"><div id="fill"></div></div>
+    <p id="msg" style="margin:10px 0 4px;">&nbsp;</p>
+    <div id="dlWrap"></div>
+    <h4 style="margin:14px 0 4px;">Log</h4>
+    <div id="log"></div>
+  </div>
+
+  <!-- RESULTS -->
+  <div class="card" id="resultsCard" style="display:none">
+    <h2>Results <small class="muted" id="rowCount"></small></h2>
+    <div class="filter-box">
+      <input type="text" id="filter" placeholder="Filter rows (description, category, seller, city…)">
+      <small class="muted">Click a column header to sort. Click again to reverse.</small>
+    </div>
+    <div class="table-wrap">
+      <table class="results" id="tbl">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = {
+  categories: [],    // [{name, count, level}]
+  selected: new Set(),
+  rows: [],
+  sort: { key: null, dir: 1 },
+  filename: null,
+};
+
+const COLUMNS = [
+  { key: "assetId",              label: "ID",            num: true },
+  { key: "assetShortDescription", label: "Description",  cls: "desc",
+    render: (r) => linkify(r.assetShortDescription, r.listingUrl) },
+  { key: "categoryDescription",   label: "Category" },
+  { key: "currentBid",            label: "Bid $",        num: true,
+    render: (r) => money(r.currentBid) },
+  { key: "estTypical",            label: "Est $",        num: true,
+    render: (r) => money(r.estTypical) },
+  { key: "estLow",                label: "Est low",      num: true,
+    render: (r) => money(r.estLow) },
+  { key: "estHigh",               label: "Est high",     num: true,
+    render: (r) => money(r.estHigh) },
+  { key: "estMargin",             label: "Est − Bid",    num: true,
+    render: (r) => marginCell(r.estMargin) },
+  { key: "bidCount",              label: "Bids",         num: true },
+  { key: "companyName",           label: "Seller" },
+  { key: "locationCity",          label: "City" },
+  { key: "locationState",         label: "ST" },
+  { key: "proximityDistance",     label: "Dist mi",      num: true,
+    render: (r) => (r.proximityDistance === "" ? "" : Number(r.proximityDistance).toFixed(1)) },
+  { key: "assetAuctionEndDate",   label: "Ends" },
+  { key: "estRationale",          label: "Rationale",    cls: "rationale" },
+];
+
+function money(v) {
+  if (v === "" || v === null || v === undefined) return "";
+  const n = Number(v);
+  if (!isFinite(n)) return "";
+  return "$" + n.toLocaleString(undefined, { maximumFractionDigits: 0 });
+}
+function marginCell(v) {
+  if (v === "" || v === null || v === undefined) return "";
+  const n = Number(v);
+  if (!isFinite(n)) return "";
+  const s = (n >= 0 ? "+$" : "−$") + Math.abs(n).toLocaleString(undefined, { maximumFractionDigits: 0 });
+  return `<span class="${n >= 0 ? 'pos' : 'neg'}">${s}</span>`;
+}
+function linkify(text, url) {
+  if (!text) return "";
+  const safe = String(text).replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
+  if (!url) return safe;
+  return `<a href="${url}" target="_blank" rel="noopener">${safe}</a>`;
+}
+function log(line) {
+  $("log").textContent += line + "\n";
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+// --- Categories ---------------------------------------------------------
+async function loadCategories() {
+  $("loadCats").disabled = true;
+  $("loadCats").textContent = "Loading...";
+  const fd = new FormData();
+  fd.set("zipcode", $("zipcode").value);
+  fd.set("radius", $("radius").value);
+  fd.set("business_id", $("business_id").value);
+  try {
+    const resp = await fetch("/categories", { method: "POST", body: fd });
+    const data = await resp.json();
+    if (!data.ok) throw new Error(data.error || "failed");
+    state.categories = data.categories || [];
+    renderCategories(data.total);
+    $("catCard").style.display = "";
+    $("llmCard").style.display = "";
+    selectAll();
+  } catch (e) {
+    alert("Category load failed: " + e.message);
+  } finally {
+    $("loadCats").disabled = false;
+    $("loadCats").textContent = "Load categories";
+  }
+}
+
+function renderCategories(total) {
+  const host = $("cats");
+  host.innerHTML = "";
+  state.categories.forEach((c) => {
+    const id = "cat_" + c.name.replace(/[^a-z0-9]/gi, "_");
+    const row = document.createElement("label");
+    row.className = "cat-row level-" + c.level;
+    row.innerHTML = `
+      <input type="checkbox" value="${c.name.replace(/"/g, '&quot;')}" data-level="${c.level}">
+      <span>${c.name}</span>
+      <span class="count">${c.count}</span>`;
+    host.appendChild(row);
+  });
+  host.querySelectorAll("input[type=checkbox]").forEach((cb) =>
+    cb.addEventListener("change", onCatChange));
+  $("catSummary").textContent = ` · ${total} total listings in this area`;
+  updateSelectedCount();
+  refreshGoState();
+}
+
+function onCatChange(e) {
+  const name = e.target.value;
+  if (e.target.checked) state.selected.add(name);
+  else state.selected.delete(name);
+  updateSelectedCount();
+  refreshGoState();
+}
+function updateSelectedCount() {
+  $("catSel").textContent = `${state.selected.size} selected`;
+}
+
+function selectAll() {
+  state.selected = new Set(state.categories.map((c) => c.name));
+  $("cats").querySelectorAll("input[type=checkbox]").forEach((cb) => (cb.checked = true));
+  updateSelectedCount();
+  refreshGoState();
+}
+function selectNone() {
+  state.selected.clear();
+  $("cats").querySelectorAll("input[type=checkbox]").forEach((cb) => (cb.checked = false));
+  updateSelectedCount();
+  refreshGoState();
+}
+function selectLevel1Only() {
+  state.selected.clear();
+  $("cats").querySelectorAll("input[type=checkbox]").forEach((cb) => {
+    const lvl = cb.getAttribute("data-level");
+    cb.checked = lvl === "1";
+    if (cb.checked) state.selected.add(cb.value);
+  });
+  updateSelectedCount();
+  refreshGoState();
+}
+
+function refreshGoState() {
+  const ready = state.categories.length > 0 && state.selected.size > 0;
+  $("go").disabled = !ready;
+  $("goHint").textContent = ready ? "" :
+    (state.categories.length === 0 ? "Load categories first."
+                                   : "Select at least one category.");
+}
+
+// --- Start scrape -------------------------------------------------------
+async function startScrape() {
+  const llmEnabled = $("llm_enabled").checked;
+  const apiKey = $("llm_api_key").value.trim();
+  if (llmEnabled && !apiKey) { alert("Enter an API key or uncheck 'Estimate prices'."); return; }
+
+  const body = {
+    zipcode: $("zipcode").value,
+    radius: $("radius").value,
+    business_id: $("business_id").value,
+    restrict: $("restrict").checked,
+    categories: Array.from(state.selected),
+    llm_enabled: llmEnabled,
+    llm_provider: $("llm_provider").value,
+    llm_model: $("llm_model").value,
+    llm_api_key: apiKey,
+  };
+
+  $("go").disabled = true;
+  $("progress").style.display = "";
+  $("log").textContent = "";
+  $("dlWrap").innerHTML = "";
+  $("resultsCard").style.display = "none";
+
+  const resp = await fetch("/start", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json();
+  if (!data.ok) {
+    alert(data.error || "start failed");
+    $("go").disabled = false;
+    return;
+  }
+  state.filename = data.filename;
+  log("Job started. Output file: " + data.filename);
+
+  const es = new EventSource("/events");
+  es.onmessage = (ev) => {
+    const p = JSON.parse(ev.data);
+    renderProgress(p);
+    log(`[${p.status}/${p.phase || "-"}] p${p.page || 0}/${p.pages || 0} ` +
+        `fetched=${p.fetched || 0} kept=${p.unique || 0} ` +
+        `priced=${p.estimate_done || 0}/${p.estimate_total || 0} — ${p.message || ""}`);
+  };
+  es.addEventListener("done", async () => {
+    es.close();
+    $("go").disabled = false;
+    log("Stream closed.");
+    if (state.filename) {
+      $("dlWrap").innerHTML =
+        `<a class="dl" href="/download/${state.filename}">Download ${state.filename}</a>`;
+    }
+    await loadResults();
+  });
+  es.onerror = () => { es.close(); $("go").disabled = false; log("Stream error."); };
+}
+
+function renderProgress(p) {
+  $("st").textContent = p.status || "idle";
+  $("st").className = "status " + (p.status || "idle");
+  $("total").textContent = p.total ?? 0;
+  $("page").textContent = p.page ?? 0;
+  $("pages").textContent = p.pages ?? 0;
+  $("fetched").textContent = p.fetched ?? 0;
+  $("unique").textContent = p.unique ?? 0;
+  $("priced").textContent = p.estimate_done ?? 0;
+  $("pricedTotal").textContent = p.estimate_total ?? 0;
+  let pct = 0;
+  if (p.phase === "estimate" && p.estimate_total) {
+    pct = (p.estimate_done / p.estimate_total) * 100;
+  } else if (p.total) {
+    pct = (p.fetched / p.total) * 100;
+  }
+  $("fill").style.width = Math.min(100, pct) + "%";
+  if (p.message) $("msg").textContent = p.message;
+}
+
+// --- Results table ------------------------------------------------------
+async function loadResults() {
+  const resp = await fetch("/results");
+  const data = await resp.json();
+  state.rows = data.rows || [];
+  if (!state.rows.length) return;
+  $("resultsCard").style.display = "";
+  $("rowCount").textContent = `· ${state.rows.length} rows`;
+  renderTable();
+}
+
+function renderTable() {
+  const thead = $("tbl").querySelector("thead");
+  const tbody = $("tbl").querySelector("tbody");
+  thead.innerHTML = "<tr>" + COLUMNS.map((c) => {
+    const arrow = state.sort.key === c.key ? (state.sort.dir > 0 ? "▲" : "▼") : "";
+    return `<th data-k="${c.key}" data-num="${c.num ? 1 : 0}">${c.label}<span class="arrow">${arrow}</span></th>`;
+  }).join("") + "</tr>";
+  thead.querySelectorAll("th").forEach((th) => {
+    th.addEventListener("click", () => {
+      const k = th.getAttribute("data-k");
+      if (state.sort.key === k) state.sort.dir = -state.sort.dir;
+      else { state.sort.key = k; state.sort.dir = 1; }
+      renderTable();
+    });
+  });
+
+  const q = $("filter").value.trim().toLowerCase();
+  let rows = state.rows;
+  if (q) {
+    rows = rows.filter((r) =>
+      (r.assetShortDescription + " " + r.categoryDescription + " " +
+       r.companyName + " " + r.locationCity + " " + r.locationState)
+        .toLowerCase().includes(q));
+  }
+  if (state.sort.key) {
+    const k = state.sort.key;
+    const col = COLUMNS.find((c) => c.key === k);
+    rows = rows.slice().sort((a, b) => {
+      let av = a[k], bv = b[k];
+      if (col && col.num) {
+        av = av === "" || av === null ? -Infinity : Number(av);
+        bv = bv === "" || bv === null ? -Infinity : Number(bv);
+      } else {
+        av = (av || "").toString().toLowerCase();
+        bv = (bv || "").toString().toLowerCase();
+      }
+      if (av < bv) return -state.sort.dir;
+      if (av > bv) return state.sort.dir;
+      return 0;
+    });
+  }
+
+  tbody.innerHTML = rows.map((r) => {
+    return "<tr>" + COLUMNS.map((c) => {
+      const cls = (c.cls ? c.cls + " " : "") + (c.num ? "num" : "");
+      const val = c.render ? c.render(r) : (r[c.key] ?? "");
+      return `<td class="${cls}">${val}</td>`;
+    }).join("") + "</tr>";
+  }).join("");
+}
+
+// --- Wire up ------------------------------------------------------------
+$("loadCats").addEventListener("click", loadCategories);
+$("selAll").addEventListener("click", selectAll);
+$("selNone").addEventListener("click", selectNone);
+$("selL1").addEventListener("click", selectLevel1Only);
+$("go").addEventListener("click", startScrape);
+$("filter").addEventListener("input", renderTable);
+function syncLlmFields() {
+  const on = $("llm_enabled").checked;
+  $("llmFields").style.opacity = on ? 1 : 0.4;
+  $("llmFields").querySelectorAll("input, select").forEach((el) => (el.disabled = !on));
+}
+$("llm_enabled").addEventListener("change", syncLlmFields);
+syncLlmFields();
+</script>
+</body>
+</html>
